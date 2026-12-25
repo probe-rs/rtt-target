@@ -25,3 +25,6 @@ defmt = ["dep:defmt"]
 
 [package.metadata.docs.rs]
 features = ["defmt"]
+
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }

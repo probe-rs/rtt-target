@@ -3,9 +3,10 @@
 //! RTT must have been initialized by using one of the `rtt_init` macros. Otherwise you will get a
 //! linker error at compile time.
 //!
-//! Panics are always logged to the print and defmt channels, if they are configured. Upon panicking
-//! the channel mode is also automatically set to `BlockIfFull`, so that the full message will
-//! always be logged.
+//! The first panic is reported to the configured print and defmt channels.
+//! The print channel switches to `BlockIfFull`. If reporting itself panics,
+//! the handler halts without trying to log the nested panic. The original
+//! message may be incomplete.
 //! If the code somehow manages to panic at runtime before RTT is initialized (quite unlikely),
 //! or if the print channel doesn't exist, nothing is logged.
 //!
@@ -40,28 +41,58 @@
 
 #![no_std]
 
-use core::{fmt::Write, panic::PanicInfo};
-use portable_atomic::{compiler_fence, Ordering};
+use core::cell::Cell;
+use critical_section::{CriticalSection, Mutex};
 
+#[cfg(not(test))]
+use core::{fmt::Write, panic::PanicInfo};
+#[cfg(not(test))]
+use portable_atomic::{compiler_fence, Ordering};
+#[cfg(not(test))]
 use rtt_target::{with_terminal_channel, ChannelMode};
 
+// The panic handler never returns. Keep the flag set even if a logger
+// panics before it can release its own lock.
+fn report_once(cs: CriticalSection<'_>, report: impl FnOnce()) {
+    static REPORTING: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
+    if !REPORTING.borrow(cs).replace(true) {
+        report();
+    }
+}
+
+#[cfg(not(test))]
 #[inline(never)]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    critical_section::with(|_| {
-        #[cfg(feature = "defmt")]
-        defmt::error!("{}", defmt::Display2Format(info));
+    critical_section::with(|cs| {
+        report_once(cs, || {
+            #[cfg(feature = "defmt")]
+            defmt::error!("{}", defmt::Display2Format(info));
 
-        with_terminal_channel(|term| {
-            term.set_mode(ChannelMode::BlockIfFull);
-            let mut channel = term.write(0);
+            with_terminal_channel(|term| {
+                term.set_mode(ChannelMode::BlockIfFull);
+                let mut channel = term.write(0);
 
-            writeln!(channel, "{}", info).ok();
+                writeln!(channel, "{}", info).ok();
+            });
         });
-
         // we should never leave critical section
         loop {
             compiler_fence(Ordering::SeqCst);
         }
     })
+}
+
+#[test]
+fn nested_panic_does_not_reenter_the_logger() {
+    let mut reports = 0;
+    critical_section::with(|cs| {
+        report_once(cs, || {
+            reports += 1;
+            critical_section::with(|nested| {
+                report_once(nested, || reports += 1);
+            });
+        });
+    });
+    assert_eq!(reports, 1);
 }
